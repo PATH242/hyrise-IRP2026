@@ -172,7 +172,7 @@ static std::vector<std::string> payload_column_order(const std::string& table_na
 // Configuration parsed from the command line
 // ---------------------------------------------------------------------------------------------------------------
 struct Options {
-  int cores = size_t{0};  // 0 = all available
+  uint32_t cores = 0;  // 0 = all available; otherwise the scheduler is limited to CPUs 0..cores-1
   std::string routine;
   std::string branch;
   std::string commit;
@@ -195,6 +195,7 @@ static void print_usage() {
             << "  --harness  <operator[,sql]>      which harnesses to run (default operator,sql)\n"
             << "  --payload  <1,4[,8,all]>         payload widths for the operator harness (default 1,4)\n"
             << "  --runs     <n>                   total runs; the first is a discarded warm-up (default 11)\n"
+            << "  --cores    <n>                   number of cores/workers to use (default all available)\n"
             << "  --out      <path>                CSV to append to (default SORT_RESULTS.csv)\n"
             << "  --branch/--commit/--machine <s>  metadata stamped into every row\n";
 }
@@ -246,7 +247,7 @@ static Options parse_options(int argc, char* argv[]) {
       print_usage();
       std::exit(0);
     } else if (flag == "--cores") {
-      options.cores = std::stoul(next());
+      options.cores = static_cast<uint32_t>(std::stoul(next()));
     } else {
       std::cerr << "unknown option: " << flag << "\n";
       print_usage();
@@ -423,7 +424,7 @@ static void write_header_if_needed(const std::string& path) {
   }
 
   auto out_file = std::ofstream{path};
-  out_file << "ROUTINE,BRANCH,COMMIT,MACHINE,HARNESS,MATERIALIZED,TABLE,KEY_SET,KEY_COLS,SORT_KEY,SCALE,"
+  out_file << "ROUTINE,BRANCH,COMMIT,MACHINE,CORES,HARNESS,MATERIALIZED,TABLE,KEY_SET,KEY_COLS,SORT_KEY,SCALE,"
               "ENCODING,PAYLOAD_COLS,ROW_COUNT,RUN_ID,TOTAL_US";
   for (const auto& phase : PHASES) {
     out_file << ',' << phase.csv_column;
@@ -439,8 +440,9 @@ static void append_samples(const Options& options, const std::vector<std::string
 
   for (auto run_id = size_t{0}; run_id < samples.size(); ++run_id) {
     const auto& sample = samples[run_id];
-    out_file << std::format(R"("{}","{}","{}","{}","{}",{},"{}","{}",{},"{}",{},"{}",{},{},{},{})", options.routine,
-                            options.branch, options.commit, options.machine, harness, materialized ? 1 : 0, TABLE_NAME,
+    out_file << std::format(R"("{}","{}","{}","{}",{},"{}",{},"{}","{}",{},"{}",{},"{}",{},{},{},{})", options.routine,
+                            options.branch, options.commit, options.machine, Hyrise::get().topology.num_cpus(), harness,
+                            materialized ? 1 : 0, TABLE_NAME,
                             options.key_set, key_columns.size(), key_columns_joined, options.scale_factor,
                             ENCODING_TAG, payload_columns, row_count, run_id, sample.total_us);
     for (const auto phase_us : sample.phase_us) {
@@ -471,6 +473,9 @@ int main(int argc, char* argv[]) {
 
   auto benchmark_config = std::make_shared<BenchmarkConfig>();
   benchmark_config->cache_binary_tables = true;
+  // The table generator switches the topology to data_preparation_cores (default: all) for generation and afterwards
+  // to benchmark_config->cores. Without this, --cores would be reset to all cores after the data is generated.
+  benchmark_config->cores = options.cores;
   silent_tpch_generation(options.scale_factor, benchmark_config);
 
   // Depends on the generated table, so it cannot be a constant: which columns are payload depends on the key set.
