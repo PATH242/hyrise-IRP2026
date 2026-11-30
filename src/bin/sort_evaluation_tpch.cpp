@@ -172,7 +172,7 @@ static std::vector<std::string> payload_column_order(const std::string& table_na
 // Configuration parsed from the command line
 // ---------------------------------------------------------------------------------------------------------------
 struct Options {
-  int cores = size_t{0};  // 0 = all available
+  uint32_t cores = 0;  // 0 = all available; otherwise the scheduler is limited to CPUs 0..cores-1
   std::string routine;
   std::string branch;
   std::string commit;
@@ -247,7 +247,7 @@ static Options parse_options(int argc, char* argv[]) {
       print_usage();
       std::exit(0);
     } else if (flag == "--cores") {
-      options.cores = std::stoul(next());
+      options.cores = static_cast<uint32_t>(std::stoul(next()));
     } else {
       std::cerr << "unknown option: " << flag << "\n";
       print_usage();
@@ -474,6 +474,9 @@ int main(int argc, char* argv[]) {
 
   auto benchmark_config = std::make_shared<BenchmarkConfig>();
   benchmark_config->cache_binary_tables = true;
+  // The table generator switches the topology to data_preparation_cores (default: all) for generation and afterwards
+  // to benchmark_config->cores. Without this, --cores would be reset to all cores after the data is generated.
+  benchmark_config->cores = options.cores;
   silent_tpch_generation(options.scale_factor, benchmark_config);
 
   // Depends on the generated table, so it cannot be a constant: which columns are payload depends on the key set.
