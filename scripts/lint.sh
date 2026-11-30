@@ -11,7 +11,8 @@ exitcode=0
 #  - build/include_subdir: Does not work well with our structure of using lib, test, and third_party directories.
 #  - whitespace/indent_namespace: Has a lot of false positives, see https://github.com/cpplint/cpplint/issues/401
 #  - build/namespaces/{source,header}/namespace/nonliterals: We use `using namespace hyrise` a lot in anonymous namespaces.
-find src \( -iname "*.cpp" -o -iname "*.hpp" \) -print0 | parallel --null --no-notice -j 100% --nice 17 /usr/bin/env python3 ./third_party/cpplint/cpplint.py --verbose=0 --extensions=hpp,cpp --counting=detailed --filter=-legal/copyright,-runtime/references,-build/c++11,-build/c++17,-readability/nolint,-readability/inheritance,-whitespace/braces,-build/include_subdir,-whitespace/indent_namespace,-build/namespaces/source/namespace/nonliterals,-build/namespaces/header/namespace/nonliterals --linelength=120 {} 2\>\&1 \| grep -v \'\^Done processing\' \| grep -v \'\^Total errors found: 0\' \; test \${PIPESTATUS[0]} -eq 0
+#  - build/namespaces/source/block/nonliterals: We use `using namespace hyrise` a lot in anonymous namespaces.
+find src \( -iname "*.cpp" -o -iname "*.hpp" \) -print0 | parallel --null --no-notice -j 100% --nice 17 /usr/bin/env python3 ./third_party/cpplint/cpplint.py --verbose=0 --extensions=hpp,cpp --counting=detailed --filter=-legal/copyright,-runtime/references,-build/c++11,-build/c++17,-readability/nolint,-readability/inheritance,-whitespace/braces,-build/include_subdir,-whitespace/indent_namespace,-build/namespaces/source/namespace/nonliterals,-build/namespaces/header/namespace/nonliterals,-build/namespaces/source/block/nonliterals --linelength=120 {} 2\>\&1 \| grep -v \'\^Done processing\' \| grep -v \'\^Total errors found: 0\' \; test \${PIPESTATUS[0]} -eq 0
 let "exitcode |= $?"
 #                             /------------------ runs in parallel -------------------\
 # Conceptual: find | parallel python cpplint \| grep -v \| test \${PIPESTATUS[0]} -eq 0
@@ -53,6 +54,13 @@ fi
 
 # Tests should not include any type of random behavior, see #1321.
 output=$(grep -rHEn '#include <random>|std::random|std::[a-z_]+_engine|std::[a-z_]+_distribution' src/test | grep -v std::random_access_iterator_tag | sed 's/^\([a-zA-Z/._]*:[0-9]*\).*/\1  Tests should not include any type of random behavior, see #1321./')
+if [ ! -z "$output" ]; then
+	echo "$output"
+	exitcode=1
+fi
+
+# Semi-/anti-joins should be written with a hyphen ("semi-join", not "semi join").
+output=$(grep -rHnEi '\b(semi|anti) join\b' src | sed 's/^\([a-zA-Z/._]*:[0-9]*\).*/\1  Write "semi-join" and "anti-join" with a hyphen./')
 if [ ! -z "$output" ]; then
 	echo "$output"
 	exitcode=1
