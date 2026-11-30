@@ -891,7 +891,9 @@ std::shared_ptr<const Table> Sort::_on_execute() {
 }
 
 Sort::Config::Config()
-    : max_parallelism(std::thread::hardware_concurrency()),
+    // Follow the topology (not hardware_concurrency) so that restricting the topology (e.g., the --cores option of
+    // sort_evaluation_tpch) also limits IPS4o's own thread pool, including Sorts created by the LQPTranslator.
+    : max_parallelism(std::max<size_t>(size_t{1}, Hyrise::get().topology.num_cpus())),
       block_size(256),
       bucket_count(max_parallelism * 2),
       samples_per_classifier(4),
