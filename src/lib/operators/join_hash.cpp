@@ -65,7 +65,7 @@ std::shared_ptr<AbstractOperator> JoinHash::_on_deep_copy(
                                     _secondary_predicates);
 }
 
-void JoinHash::_on_set_parameters(const std::unordered_map<ParameterID, AllTypeVariant>& parameters) {}
+void JoinHash::_on_set_parameters(const std::unordered_map<ParameterID, AllTypeVariant>& /*parameters*/) {}
 
 size_t JoinHash::calculate_radix_bits(const size_t build_side_size, const size_t probe_side_size) {
   /*
@@ -441,7 +441,7 @@ class JoinHash::JoinHashImpl : public AbstractReadOnlyOperatorImpl {
 
     /**
      * 3. Build hash tables.
-     *    In the case of semi or anti joins, we do not need to track all rows on the hashed side, just one per value.
+     *    In the case of semi-/anti-joins, we do not need to track all rows on the hashed side, just one per value.
      *    value. However, if we have secondary predicates, those might fail on that single row. In that case, we DO need
      *    all rows.
      *    We use the probe side's Bloom filter to exclude values from the hash table that will not be accessed in the
