@@ -169,6 +169,7 @@ static std::vector<std::string> split(const std::string& value, const char delim
 // Options
 // ---------------------------------------------------------------------------------------------------------------
 struct Options {
+  uint32_t cores = 0;  // 0 = all available; otherwise the scheduler is limited to CPUs 0..cores-1
   std::string routine;
   std::string branch;
   std::string commit;
@@ -192,6 +193,7 @@ static void print_usage() {
             << "  --out        <path>           CSV to append to (default SORT_RESULTS.csv)\n"
             << "  --cache-dir  <path>           projected-table cache (default tpcds_sort_cache)\n"
             << "  --generate-only               build and cache the projected table, then exit\n"
+            << "  --cores      <n>              number of cores/workers to use (default all available)\n"
             << "  --branch/--commit/--machine <s>  metadata stamped into every row\n";
 }
 
@@ -224,6 +226,8 @@ static Options parse_options(int argc, char* argv[]) {
       options.cache_dir = next();
     } else if (flag == "--generate-only") {
       options.generate_only = true;
+    } else if (flag == "--cores") {
+      options.cores = static_cast<uint32_t>(std::stoul(next()));
     } else if (flag == "--branch") {
       options.branch = next();
     } else if (flag == "--commit") {
@@ -395,10 +399,14 @@ static std::vector<RunSample> measure_operator(const std::shared_ptr<AbstractOpe
                                                const size_t run_count) {
   auto samples = std::vector<RunSample>{};
   samples.reserve(run_count - 1);
+  auto config = Sort::Config{};
+  config.max_parallelism = Hyrise::get().topology.num_cpus();  // honors --cores (set before this is called)
+  config.bucket_count    = config.max_parallelism * 2;
 
   for (auto run_id = size_t{0}; run_id < run_count; ++run_id) {
     const auto start = std::chrono::steady_clock::now();
-    auto sort = std::make_shared<Sort>(input, sort_definitions, Chunk::DEFAULT_SIZE, Sort::ForceMaterialization::Yes);
+    auto sort = std::make_shared<Sort>(input, sort_definitions, Chunk::DEFAULT_SIZE, Sort::ForceMaterialization::Yes,
+                                       config);
     sort->execute();
     const auto end = std::chrono::steady_clock::now();
 
@@ -425,7 +433,7 @@ static void write_header_if_needed(const std::string& path) {
   }
 
   auto out_file = std::ofstream{path};
-  out_file << "ROUTINE,BRANCH,COMMIT,MACHINE,BENCHMARK,HARNESS,MATERIALIZED,TABLE,KEY_SET,KEY_COLS,SORT_KEY,SCALE,"
+  out_file << "ROUTINE,BRANCH,COMMIT,MACHINE,CORES,BENCHMARK,HARNESS,MATERIALIZED,TABLE,KEY_SET,KEY_COLS,SORT_KEY,SCALE,"
               "ENCODING,PAYLOAD_COLS,ROW_COUNT,RUN_ID,TOTAL_US";
   for (const auto& phase : PHASES) {
     out_file << ',' << phase.csv_column;
@@ -441,8 +449,9 @@ static void append_samples(const Options& options, const Experiment& experiment,
 
   for (auto run_id = size_t{0}; run_id < samples.size(); ++run_id) {
     const auto& sample = samples[run_id];
-    out_file << std::format(R"("{}","{}","{}","{}","{}","{}",{},"{}","{}",{},"{}",{},"{}",{},{},{},{})",
-                            options.routine, options.branch, options.commit, options.machine, BENCHMARK_TAG,
+    out_file << std::format(R"("{}","{}","{}","{}",{},"{}","{}",{},"{}","{}",{},"{}",{},"{}",{},{},{},{})",
+                            options.routine, options.branch, options.commit, options.machine,
+                            Hyrise::get().topology.num_cpus(), BENCHMARK_TAG,
                             "operator", 1, experiment.table, experiment.name, key_columns.size(), key_columns_joined,
                             scale_factor, ENCODING_TAG, 1, row_count, run_id, sample.total_us);
     for (const auto phase_us : sample.phase_us) {
@@ -465,6 +474,9 @@ int main(int argc, char* argv[]) {
                            options.experiment, experiment.table, join(experiment.key_columns, ", "),
                            experiment.payload_column, options.run_count);
 
+  if (options.cores > 0) {
+    Hyrise::get().topology.use_default_topology(options.cores);
+  }
   const auto node_queue_scheduler = std::make_shared<NodeQueueScheduler>();
   Hyrise::get().set_scheduler(node_queue_scheduler);
 
