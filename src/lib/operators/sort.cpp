@@ -4,11 +4,9 @@
 #include <array>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <iterator>
@@ -17,15 +15,10 @@
 #include <numeric>
 #include <ranges>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 #include <boost/sort/pdqsort/pdqsort.hpp>
 
@@ -627,73 +620,40 @@ std::vector<std::vector<size_t>> compute_merge_path_boundaries(
   return boundaries;
 }
 
-// Target run count for the merge path, i.e. how far the cascade reduces the runs before partitioning. This is the
-// adaptive variant of the fan-in cap: rather than bounding a loser tree's width, it bounds the input of the one step
-// whose cost actually grows superlinearly in the run count -- the merge path.
+// Number of independent k-way merges in the first stage (see merge_first_stage). This is the single place to change
+// the policy. The default is one merge per worker, so the first stage fills the machine without merge path, and the
+// fan-in of each merge follows from it: k = ceil(run_count / merge_count), i.e. chunks / workers.
 //
-// Computing one partition boundary from zero advances the frontier by roughly R/k elements per scan of all R runs, so
-// a boundary costs O(R^2 * log(N/P)) comparisons and the whole phase O(P * R^2 * log(N/P)), while the merge itself is
-// only O(N * log2 R). Measured on sidon (TPC-H SF1 and SF10, TPC-DS catalog_sales; R = 92, 220 and 916 runs over
-// N = 6M, 14.4M and 60M rows) the merge path follows
-//
-//     MERGE_PATH ~ a * P * R^2 * ln(N / P),   a ~ 1e-3 us,
-//     MERGE      ~ b * N * log2(R),           b ~ 2e-3 us,
-//
-// with `a` varying by less than 2x across a hundredfold range of R^2. Requiring the merge path to stay at a fraction
-// THETA of the merge and solving for R gives a target that grows with the square root of the rows per partition; over
-// the measured range the solution is within one percent of
-//
-//     R_target ~ MERGE_PATH_RUN_TARGET_COEFFICIENT * sqrt(N / P).
-//
-// Consequences worth knowing before reading results: the target is ~81 runs at SF1, ~260 at SF10 and ~830 at SF100,
-// so a fixed cap in the tens is far below it at every scale we run; and since one level with `worker_count` groups
-// always lands at `worker_count` runs, a second level is needed only when the machine has more workers than the
-// target allows, which on sidon means inputs below ~13M rows -- where the cascade does not trigger at all.
-double merge_path_run_target(const size_t row_count, const size_t worker_count) {
-  constexpr auto MERGE_PATH_RUN_TARGET_COEFFICIENT = 0.37;
-  return MERGE_PATH_RUN_TARGET_COEFFICIENT *
-         std::sqrt(static_cast<double>(row_count) / static_cast<double>(std::max(worker_count, size_t{1})));
+// Returning a value <= 1, or one >= run_count, skips the first stage entirely (single partitioned merge over every
+// run -- the previous behaviour).
+size_t determine_first_stage_merge_count(const size_t /*run_count*/, const size_t /*row_count*/,
+                                         const size_t worker_count) {
+  return worker_count;
 }
 
-// Hysteresis on the decision to cascade at all. A run count just above the target does not justify a full extra pass
-// over every row, so the cascade starts only once the run count exceeds the target by this factor. Without it the
-// pipeline would have a discontinuity: one run more than the target would add a pass that moves 100% of the data.
-constexpr double CASCADE_HYSTERESIS = 1.5;
-
-// Number of groups one cascade level splits `run_count` runs into. Two lower bounds meet here:
-//   * ceil(run_count / target) is what the merge path needs -- enough groups that the level's output is at or below
-//     the target.
-//   * worker_count is what the machine needs. The first bound alone can be tiny (3 groups for 92 runs at a target of
-//     32), which would run a level at a fraction of the available parallelism while still moving every row. Taking
-//     the larger of the two keeps the traffic identical and the trees narrower, at full occupancy.
-// Returns `run_count` itself when no reduction is possible, which the caller reads as "stop cascading".
-size_t cascade_group_count(const size_t run_count, const size_t worker_count, const double run_target) {
-  const auto target = std::max(size_t{2}, static_cast<size_t>(run_target));
-  const auto groups = std::max(div_ceil(run_count, target), std::min(worker_count, run_count));
-  // At least two groups, so a level that runs always merges something; never more groups than runs, so a level that
-  // cannot reduce reports run_count and the caller stops.
-  return std::clamp(groups, std::min(size_t{2}, run_count), run_count);
-}
-
-// One cascade level: split `runs` into `group_count` contiguous, balanced groups and merge each group with its own
-// loser tree, one task per group, no merge path. Each group's
-// result is written to `output` at the position its rows occupy in merged order (the prefix sum of the group sizes),
-// so the next level's runs again lie contiguously and in run order. Returns those runs.
+// First stage: split `runs` into exactly `merge_count` contiguous, balanced groups -- so each group holds
+// floor(R / merge_count) or ceil(R / merge_count) runs, and k = ceil(R / merge_count) -- and merge every group with its
+// own loser tree, one task per group, no merge path. The merged groups are written to `output` in merged order (at the
+// prefix sum of the group sizes). Returns one run per group, in group order, for the second stage.
+//
+// A group that holds a single run is already sorted, so it is passed through untouched rather than copied: its entry
+// in the returned list simply points at the original run. When runs are only slightly more than merges (e.g. 153 runs
+// on 120 workers, where 87 groups are singletons), this avoids a pass over most of the data that would change nothing.
 //
 // Groups are contiguous in run order and every loser tree breaks ties by lowest index, so a row from an earlier run
-// still precedes an equal row from a later run after any number of levels: the cascade is as stable as a single merge.
-std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>> merge_cascade_level(
+// still precedes an equal row from a later run after both stages: the pipeline stays stable.
+std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>> merge_first_stage(
     const std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>& runs, const size_t key_size,
-    const size_t group_count, NormalizedKeyRow* output) {
+    const size_t merge_count, NormalizedKeyRow* output) {
   const auto run_count = runs.size();
-  DebugAssert(group_count > 1 && group_count < run_count, "A level must reduce the run count to more than one run.");
+  DebugAssert(merge_count > 1 && merge_count < run_count, "The first stage must reduce the run count to > 1 runs.");
 
   const auto group_first_run = [&](const size_t group) {
-    return run_count * group / group_count;
+    return run_count * group / merge_count;
   };
 
-  auto group_offsets = std::vector<size_t>(group_count + 1, 0);
-  for (auto group = size_t{0}; group < group_count; ++group) {
+  auto group_offsets = std::vector<size_t>(merge_count + 1, 0);
+  for (auto group = size_t{0}; group < merge_count; ++group) {
     const auto first_run = group_first_run(group);
     const auto last_run = group_first_run(group + 1);
     DebugAssert(first_run < last_run, "Balanced grouping must not produce an empty group.");
@@ -704,19 +664,20 @@ std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>> merge_c
     group_offsets[group + 1] = group_offsets[group] + group_row_count;
   }
 
-  // Every group is merged (and therefore copied) even if it holds a single run: the level writes the whole row range
-  // of `output`, so a run left in place could be overwritten once the buffers ping-pong. With balanced groups of
-  // ceil(run_count / fan_in) this costs nothing in practice -- a singleton group cannot occur unless the run count is
-  // below twice the group count.
-  auto merged_runs = std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>(group_count);
+  auto merged_runs = std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>(merge_count);
   auto merge_tasks = std::vector<std::shared_ptr<AbstractTask>>();
-  merge_tasks.reserve(group_count);
-  for (auto group = size_t{0}; group < group_count; ++group) {
+  merge_tasks.reserve(merge_count);
+  for (auto group = size_t{0}; group < merge_count; ++group) {
     const auto first_run = group_first_run(group);
     const auto last_run = group_first_run(group + 1);
+
+    if (last_run - first_run == 1) {
+      merged_runs[group] = runs[first_run];  // singleton: already sorted, pass through without copying
+      continue;
+    }
+
     auto* group_output = output + group_offsets[group];
     merged_runs[group] = {group_output, group_output + (group_offsets[group + 1] - group_offsets[group])};
-
     merge_tasks.emplace_back(std::make_shared<JobTask>([&, group, first_run, last_run, group_output]() {
       auto group_runs = std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>(
           runs.begin() + static_cast<std::ptrdiff_t>(first_run), runs.begin() + static_cast<std::ptrdiff_t>(last_run));
@@ -729,7 +690,7 @@ std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>> merge_c
   return merged_runs;
 }
 
-// Merge each output partition delimited by `boundaries` independently, writing
+// Second stage: merge each output partition delimited by `boundaries` independently, writing
 // RowIDs straight into that partition's slice of the position list. The boundaries are precomputed by
 // compute_merge_path_boundaries so that the merge path is its own phase.
 RowIDPosList merge_partitions(const std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>& runs,
@@ -1097,20 +1058,6 @@ std::shared_ptr<AbstractOperator> Sort::_on_deep_copy(
 
 void Sort::_on_set_parameters(const std::unordered_map<ParameterID, AllTypeVariant>& parameters) {}
 
-// W1 experiment: with HYRISE_SORT_FREE_BEFORE_WRITE_OUT set (and not "0"), all sort buffers are released before the
-// output table is written, so that the write-out runs without the sort's live memory. Off by default.
-namespace {
-
-bool free_sort_buffers_before_write_out() {
-  static const auto enabled = []() {
-    const auto* value = std::getenv("HYRISE_SORT_FREE_BEFORE_WRITE_OUT");
-    return value != nullptr && std::string_view{value} != "0";
-  }();
-  return enabled;
-}
-
-}  // namespace
-
 std::shared_ptr<const Table> Sort::_on_execute() {
   auto timer = Timer{};
   const auto& input_table = left_input_table();
@@ -1297,15 +1244,12 @@ std::shared_ptr<const Table> Sort::_on_execute() {
 
   const auto sort_time = timer.lap();
 
-  // Merge the chunk runs into the final position list:
-  //   1. Cascade: while the run count exceeds the merge-path target (see merge_path_run_target) by more than
-  //      CASCADE_HYSTERESIS, merge the runs in independent contiguous groups, one task per group and no merge path
-  //      (see merge_cascade_level). The group count is the larger of what the target needs and what fills the
-  //      workers, so a level never runs narrow. Levels ping-pong between sort_scratch (dead since run generation) and
-  //      materialized_rows (fully consumed by the first level), so the cascade allocates nothing: the key bytes live
-  //      in the chunk allocations and never move, only the row records do.
-  //   2. Merge path over the remaining runs, one partition per active worker.
-  //   3. Final merge: each partition is merged by its own loser tree, writing RowIDs into the position list.
+  // Merge the sorted runs (one per chunk) into the final position list, in two stages:
+  //   1. First stage: W independent k-way merges with k = ceil(runs / W) (see determine_first_stage_merge_count), one
+  //      task each, no partitioning. Writes NormalizedKeyRows into sort_scratch (dead since run generation); singleton
+  //      groups are passed through without copying. Skipped when there are no more runs than merges.
+  //   2. Second stage: one k-way merge over the (at most W) runs left, split by merge path into one partition per
+  //      worker, writing RowIDs. Its fan-in is whatever the first stage left, not the first stage's k.
   const auto row_count = materialized_rows.size();
   auto runs = std::vector<std::pair<const NormalizedKeyRow*, const NormalizedKeyRow*>>();
   runs.reserve(chunk_count);
@@ -1315,31 +1259,18 @@ std::shared_ptr<const Table> Sort::_on_execute() {
   }
 
   const auto worker_count = merge_worker_count();
-  const auto run_target = merge_path_run_target(row_count, worker_count);
-  const auto cascade_threshold = CASCADE_HYSTERESIS * run_target;
-
-  const auto cascade_wanted = [&]() {
-    const auto live_count = runs.size();
-    return static_cast<double>(live_count) > cascade_threshold &&
-           cascade_group_count(live_count, worker_count, run_target) < live_count;
-  };
-
-  if (cascade_wanted() && sort_scratch.size() < row_count) {
-    sort_scratch = uninitialized_vector<NormalizedKeyRow>(row_count);  // only without radix run generation
+  const auto first_stage_merge_count = determine_first_stage_merge_count(runs.size(), row_count, worker_count);
+  if (first_stage_merge_count > 1 && first_stage_merge_count < runs.size()) {
+    if (sort_scratch.size() < row_count) {
+      sort_scratch = uninitialized_vector<NormalizedKeyRow>(row_count);  // only without radix run generation
+    }
+    runs = merge_first_stage(runs, normalized_key_size, first_stage_merge_count, sort_scratch.data());
   }
 
-  auto* level_output = sort_scratch.data();
-  auto* level_spare = materialized_rows.data();
-  while (cascade_wanted()) {
-    runs = merge_cascade_level(runs, normalized_key_size,
-                               cascade_group_count(runs.size(), worker_count, run_target), level_output);
-    std::swap(level_output, level_spare);
-  }
+  const auto level_time = timer.lap();
 
-  const auto cascade_time = timer.lap();
-
-  // Merge path: one partition per active worker, computed as its own phase so that the cost of finding the boundaries
-  // is reported separately from the cost of merging.
+  // Merge path of the finish: one partition per active worker, computed as its own phase so that the cost of finding
+  // the boundaries is reported separately from the cost of merging.
   const auto merge_partition_count = determine_merge_partition_count(row_count);
   const auto merge_path_boundaries =
       compute_merge_path_boundaries(runs, normalized_key_size, row_count, merge_partition_count);
@@ -1348,28 +1279,16 @@ std::shared_ptr<const Table> Sort::_on_execute() {
 
   auto position_list = merge_partitions(runs, normalized_key_size, row_count, merge_path_boundaries);
 
-  const auto final_merge_time = timer.lap();
+  const auto finish_time = timer.lap();
 
   // Note: KeyMaterialization covers the column scan, long-string sort and key normalization. Sort covers the parallel
-  // run generation, MergePath the merge-path boundaries, and MergeTime all merging (the cascade levels plus the
-  // partitioned final merge, which writes the position list). ResultMaterialization covers the output table.
+  // run generation, MergePath the second stage's merge-path boundaries, and MergeTime all merging (first stage plus
+  // partitioned second stage, which writes the position list). ResultMaterialization covers the output table.
   auto& step_performance_data = dynamic_cast<OperatorPerformanceData<OperatorSteps>&>(*performance_data);
   step_performance_data.set_step_runtime(OperatorSteps::KeyMaterialization, materialization_time);
   step_performance_data.set_step_runtime(OperatorSteps::Sort, sort_time);
   step_performance_data.set_step_runtime(OperatorSteps::MergePath, merge_path_time);
-  step_performance_data.set_step_runtime(OperatorSteps::MergeTime, cascade_time + final_merge_time);
-
-  // W1 experiment (see free_sort_buffers_before_write_out): release the sort's buffers before the output is written.
-  // The release is excluded from WRITE_OUT_US (the lap below is discarded); it only shows up in TOTAL_US.
-  if (free_sort_buffers_before_write_out()) {
-    { [[maybe_unused]] auto discarded = std::move(materialized_rows); }
-    { [[maybe_unused]] auto discarded = std::move(sort_scratch); }
-    { [[maybe_unused]] auto discarded = std::move(chunk_allocations); }
-#if defined(__GLIBC__)
-    malloc_trim(0);  // Hand the freed (possibly heap-resident) memory back to the OS.
-#endif
-    timer.lap();
-  }
+  step_performance_data.set_step_runtime(OperatorSteps::MergeTime, level_time + finish_time);
 
   // We have to materialize the output (i.e., write ValueSegments) if
   //  (a) it is requested by the user,
