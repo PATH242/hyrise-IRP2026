@@ -7,6 +7,7 @@
 #   ./run_evaluation.sh --routine kway --experiment catalog_sales
 #   ./run_evaluation.sh --prepare                           # build the TPC-DS table caches, unbound, then exit
 #   ./run_evaluation.sh --routine baseline --dry-run
+#   ./run_evaluation.sh --routine kway --cores 16           # limit both binaries to 16 cores (CORES=16 does the same)
 #
 # Two binaries, two axes:
 #   SortEvaluationTPCH        TPC-H lineitem, ORDER BY l_shipdate, PAYLOAD 1 and 4 columns (DuckDB "Sorting Again" analog)
@@ -41,6 +42,12 @@ NUMA_NODE="${NUMA_NODE:-1}"
 RUNS="${RUNS:-6}"                        # 1 discarded warm-up + 5 measured, as in both reference papers
 HARNESS="${HARNESS:-operator,sql}"       # TPC-H only; TPC-DS is operator-only by design
 
+# Cores handed to the binaries' scheduler. Empty means "do not pass --cores", i.e. every core the topology offers.
+# Both binaries stamp the count they actually ran with into the CORES column, so the CSV records it either way.
+# Note this is NOT the same knob as NUMA_NODE below: numactl decides WHICH cpus the process may touch, --cores
+# decides HOW MANY of them Hyrise schedules on.
+CORES="${CORES:-}"
+
 BENCHMARKS=(tpch tpcds)
 
 # Memory binding for --prepare. Empty means "CPU stays on NUMA_NODE, memory may spill" -- see the note above.
@@ -72,12 +79,13 @@ while [[ $# -gt 0 ]]; do
     --payload)        TPCH_PAYLOAD="$2"; shift 2 ;;
     --harness)        HARNESS="$2"; shift 2 ;;
     --runs)           RUNS="$2"; shift 2 ;;
+    --cores)          CORES="$2"; shift 2 ;;
     --binary-tpch)    BINARY_TPCH="$2"; shift 2 ;;
     --binary-tpcds)   BINARY_TPCDS="$2"; shift 2 ;;
     --prepare)        PREPARE=1; shift ;;
     --allow-dirty)    ALLOW_DIRTY=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
-    -h|--help)        sed -n '3,12p' "$0"; exit 0 ;;
+    -h|--help)        sed -n '3,13p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -89,6 +97,15 @@ die()  { printf '\033[1;31m[eval]\033[0m %s\n' "$*" >&2; exit 1; }
 wants() { local needle="$1"; local item; for item in "${BENCHMARKS[@]}"; do [[ "$item" == "$needle" ]] && return 0; done; return 1; }
 
 command -v numactl >/dev/null || die "numactl not found"
+
+# Built once and spliced into every binary invocation. Empty array = flag omitted = binary default (all cores).
+# Validated here, before anything is generated, so a typo fails in a second rather than after an hour of warm-up.
+CORES_ARG=()
+if [[ -n "$CORES" ]]; then
+  [[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die "--cores/CORES must be a positive integer, got: '${CORES}'"
+  CORES_ARG=(--cores "$CORES")
+fi
+
 mkdir -p "$WORK_ROOT"
 
 # Hyrise hardcodes dsdgen's distribution file as the RELATIVE path resources/benchmark/tpcds/tpcds.idx, resolved
@@ -161,6 +178,7 @@ log "benchmarks : ${BENCHMARKS[*]}"
 wants tpch  && log "tpch       : sf ${TPCH_SCALE_FACTORS[*]}  payload ${TPCH_PAYLOAD}  harness ${HARNESS}"
 wants tpcds && log "tpcds      : ${TPCDS_EXPERIMENTS[*]}  (scale factors and key counts come from the binary)"
 log "runs       : ${RUNS} (1 warm-up)"
+log "cores      : ${CORES:-all available (--cores not passed)}"
 wants tpch  && log "out (tpch) : ${RUN_CSV_TPCH}"
 wants tpcds && log "out (tpcds): ${RUN_CSV_TPCDS}"
 
@@ -171,14 +189,14 @@ if [[ $DRY_RUN -eq 1 ]]; then
     for sf in "${TPCH_SCALE_FACTORS[@]}"; do
       echo "  DRY: (cd ${WORK_ROOT} && ${NUMACTL[*]} ${BINARY_TPCH} --routine ${ROUTINE} --sf ${sf}" \
            "--payload ${TPCH_PAYLOAD} --harness ${HARNESS} --runs ${RUNS} --out ${RUN_CSV_TPCH}" \
-           "--branch ${BRANCH} --commit ${COMMIT} --machine ${MACHINE})" >&2
+           "--branch ${BRANCH} --commit ${COMMIT} --machine ${MACHINE} ${CORES_ARG[*]})" >&2
     done
   fi
   if wants tpcds; then
     for experiment in "${TPCDS_EXPERIMENTS[@]}"; do
       echo "  DRY: (cd ${WORK_ROOT} && ${NUMACTL[*]} ${BINARY_TPCDS} --routine ${ROUTINE}" \
            "--experiment ${experiment} --cache-dir ${WORK_ROOT}/tpcds_sort_cache --runs ${RUNS} --out ${RUN_CSV_TPCDS}" \
-           "--branch ${BRANCH} --commit ${COMMIT} --machine ${MACHINE})" >&2
+           "--branch ${BRANCH} --commit ${COMMIT} --machine ${MACHINE} ${CORES_ARG[*]})" >&2
     done
   fi
   exit 0
@@ -205,6 +223,7 @@ mkdir -p "$RUN_DIR" "$RESULTS_ROOT"
   wants tpch  && echo "tpch_harness   : ${HARNESS}"
   wants tpcds && echo "tpcds_experim. : ${TPCDS_EXPERIMENTS[*]}"
   echo "runs_per_cell  : ${RUNS} (first discarded as warm-up)"
+  echo "cores          : ${CORES:-all available (--cores not passed)}"
   echo "work_root      : ${WORK_ROOT}"
   echo
   echo "--- sort phase attribution on this branch ---"
@@ -230,7 +249,8 @@ if wants tpch; then
     log "tpch  sf=${sf} payload=${TPCH_PAYLOAD}"
     run_cell "tpch_sf${sf}" "$BINARY_TPCH" \
       --routine "$ROUTINE" --sf "$sf" --payload "$TPCH_PAYLOAD" --harness "$HARNESS" \
-      --runs "$RUNS" --out "$RUN_CSV_TPCH" --branch "$BRANCH" --commit "$COMMIT" --machine "$MACHINE"
+      --runs "$RUNS" --out "$RUN_CSV_TPCH" --branch "$BRANCH" --commit "$COMMIT" --machine "$MACHINE" \
+      "${CORES_ARG[@]}"
   done
 fi
 
@@ -240,7 +260,8 @@ if wants tpcds; then
     log "tpcds ${experiment}"
     run_cell "tpcds_${experiment}" "$BINARY_TPCDS" \
       --routine "$ROUTINE" --experiment "$experiment" --cache-dir "${WORK_ROOT}/tpcds_sort_cache" \
-      --runs "$RUNS" --out "$RUN_CSV_TPCDS" --branch "$BRANCH" --commit "$COMMIT" --machine "$MACHINE"
+      --runs "$RUNS" --out "$RUN_CSV_TPCDS" --branch "$BRANCH" --commit "$COMMIT" --machine "$MACHINE" \
+      "${CORES_ARG[@]}"
   done
 fi
 
