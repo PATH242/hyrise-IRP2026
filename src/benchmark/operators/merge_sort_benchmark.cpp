@@ -239,7 +239,7 @@ std::shared_ptr<const ZipfGenerator> zipf_generator_for(const Distribution distr
 // behind padding, so that this benchmark does not silently become a shared-prefix workload.
 constexpr auto ALPHABET = std::string_view{"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"};
 constexpr auto PREFIX_LENGTH = size_t{6};  // 62^6 = 5.68e10 representable ranks.
-constexpr auto MAX_ENCODABLE_RANK = uint64_t{56'800'235'584};
+[[maybe_unused]] constexpr auto MAX_ENCODABLE_RANK = uint64_t{56'800'235'584};
 
 // 12 chars fits libstdc++'s 15-char small-string buffer, so the characters live inside the string object and no heap
 // indirection is involved in a comparison.
